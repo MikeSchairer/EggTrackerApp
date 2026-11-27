@@ -21,14 +21,28 @@ import { LoginScreen } from './components/LoginScreen';
 import { TimeZoneModal } from './components/TimeZoneModal';
 import { MobileSplashPage } from './components/MobileSplashPage';
 import { TabCustomizeModal } from './components/TabCustomizeModal';
-import { Egg } from 'lucide-react';
-import { getTimeZone, setTimeZone, getTodayDateStr } from './utils/dateUtils';
+import { Egg, RefreshCw, Download, AlertTriangle, X } from 'lucide-react';
+import { getTimeZone, setTimeZone, getTodayDateStr, compareEggLogsDesc } from './utils/dateUtils';
 
 import { ThemeProvider } from './context/ThemeContext';
 import { AuthProvider, useAuth } from './context/AuthContext';
 import { CustomizationProvider } from './context/CustomizationContext';
-import { loadFlockState, saveFlockState, resetToSampleData, clearAllFlockData, exportBackupJson } from './utils/storage';
-import { fetchUserFlockData, saveUserFlockData } from './services/flockSyncService';
+import {
+  loadFlockState,
+  saveFlockState,
+  clearAllFlockData,
+  exportBackupJson,
+  markPendingCloudSync,
+  clearPendingCloudSync,
+  getPendingCloudSync,
+  saveRecoverySnapshot,
+  mergeFlockStates,
+} from './utils/storage';
+import {
+  fetchUserFlockEnvelope,
+  saveUserFlockData,
+  subscribeToUserFlockEnvelope,
+} from './services/flockSyncService';
 import { 
   FlockState, 
   Chicken, 
@@ -65,72 +79,166 @@ function FlockAppContent() {
   const [isTimeZoneModalOpen, setIsTimeZoneModalOpen] = useState<boolean>(false);
   const [healthInitialSubTab, setHealthInitialSubTab] = useState<'health' | 'weather' | 'predators' | 'lockdown'>('health');
 
+  const [syncError, setSyncError] = useState<string | null>(null);
+
+  // Refs to coordinate latest state across async syncs, unmount flushes, and snapshot echoes
+  const isCloudLoadedRef = useRef<boolean>(false);
+  const isApplyingRemoteRef = useRef<boolean>(false);
+  const latestStateRef = useRef<FlockState>(state);
+  latestStateRef.current = state;
+
+  const commitLocalMutation = React.useCallback(
+    (
+      updater: (prev: FlockState) => FlockState,
+      deletedMeta?: { collection: keyof FlockState; id: string },
+      snapshotReason?: string
+    ) => {
+      setState(prev => {
+        const nextCore = updater(prev);
+        const next: FlockState = {
+          ...nextCore,
+          lastModified: new Date().toISOString(),
+        };
+        saveFlockState(next);
+        markPendingCloudSync(deletedMeta?.collection, deletedMeta?.id);
+        if (snapshotReason) {
+          saveRecoverySnapshot(next, snapshotReason);
+        }
+        latestStateRef.current = next;
+        return next;
+      });
+    },
+    []
+  );
+
+  const pushStateToCloud = React.useCallback(
+    async (targetUid: string, targetState: FlockState) => {
+      try {
+        const result = await saveUserFlockData(targetUid, targetState);
+        if (result.cloudSaved) {
+          clearPendingCloudSync();
+          setSyncError(null);
+        }
+      } catch (err) {
+        console.error('Cloud sync write failed (kept safely in local storage):', err);
+        setSyncError('Could not reach cloud database right now. Your latest changes are saved on this device.');
+      }
+    },
+    []
+  );
+
   const handleSaveTimeZone = (newTz: string) => {
     setTimeZone(newTz);
-    setState(prev => {
-      const updated = { ...prev, timezone: newTz };
-      saveFlockState(updated);
-      if (user) {
-        saveUserFlockData(user.uid, updated).catch(console.error);
-      }
-      return updated;
-    });
+    commitLocalMutation(prev => ({ ...prev, timezone: newTz }));
   };
 
-  const handleSyncCustomization = React.useCallback((nextCustomization: FlockState['tabCustomization']) => {
-    setState(prev => {
-      if (JSON.stringify(prev.tabCustomization) === JSON.stringify(nextCustomization)) {
-        return prev;
-      }
-      return {
-        ...prev,
-        tabCustomization: nextCustomization,
-      };
-    });
-  }, []);
+  const handleSyncCustomization = React.useCallback(
+    (nextCustomization: FlockState['tabCustomization']) => {
+      setState(prev => {
+        if (JSON.stringify(prev.tabCustomization) === JSON.stringify(nextCustomization)) {
+          return prev;
+        }
+        const next: FlockState = {
+          ...prev,
+          tabCustomization: nextCustomization,
+          lastModified: new Date().toISOString(),
+        };
+        saveFlockState(next);
+        markPendingCloudSync();
+        latestStateRef.current = next;
+        return next;
+      });
+    },
+    []
+  );
 
-  // Cloud sync flag
-  const isCloudLoadedRef = useRef<boolean>(false);
-
-  // When user logs in or changes, sync with their private Firestore record
+  // When user logs in or changes, merge with their private Firestore record & subscribe live
   useEffect(() => {
     if (!user) {
       isCloudLoadedRef.current = false;
+      setSyncError(null);
       return;
     }
 
     let isMounted = true;
+    let unsubscribeSnapshot: (() => void) | undefined;
+
+    const applyIncomingCloudEnvelope = async (cloudState: FlockState, cloudUpdatedAt?: string) => {
+      const hasDemoData =
+        (Array.isArray(cloudState.chickens) && cloudState.chickens.some((c: any) =>
+          c.id === 'hen-pebble' || c.id === 'hen-dotty' || c.id === 'hen-winnie' ||
+          c.id === 'hen-ruby' || c.id === 'hen-celeste' || c.id === 'hen-maple' ||
+          c.id === 'hen-clover' || c.id === 'hen-opal' || c.id === 'hen-copper'
+        )) ||
+        (Array.isArray(cloudState.coops) && cloudState.coops.some((coop: any) =>
+          coop.id === 'coop-meadow' || coop.id === 'coop-heritage-barn' || coop.id === 'coop-pullet-nursery'
+        ));
+
+      const currentLocal = loadFlockState();
+      if (hasDemoData) {
+        saveFlockState(currentLocal);
+        await pushStateToCloud(user.uid, currentLocal);
+        isCloudLoadedRef.current = true;
+        return;
+      }
+
+      if (currentLocal.eggLogs.length > 0 || currentLocal.chickens.length > 0) {
+        saveRecoverySnapshot(currentLocal, 'pre_cloud_merge');
+      }
+
+      const { merged, shouldPushToCloud } = mergeFlockStates(
+        latestStateRef.current.eggLogs.length >= currentLocal.eggLogs.length ? latestStateRef.current : currentLocal,
+        cloudState,
+        cloudUpdatedAt
+      );
+
+      saveFlockState(merged);
+      latestStateRef.current = merged;
+
+      if (!shouldPushToCloud) {
+        clearPendingCloudSync();
+        isApplyingRemoteRef.current = true;
+      }
+      setState(merged);
+      isCloudLoadedRef.current = true;
+
+      if (shouldPushToCloud) {
+        await pushStateToCloud(user.uid, merged);
+      } else {
+        setSyncError(null);
+      }
+    };
+
     async function syncUserData() {
       if (!user) return;
       try {
-        const cloudData = await fetchUserFlockData(user.uid);
-        if (isMounted) {
-          const hasDemoData = cloudData && (
-            (Array.isArray(cloudData.chickens) && cloudData.chickens.some((c: any) => 
-              c.id === 'hen-pebble' || c.id === 'hen-dotty' || c.id === 'hen-winnie' ||
-              c.id === 'hen-ruby' || c.id === 'hen-celeste' || c.id === 'hen-maple' ||
-              c.id === 'hen-clover' || c.id === 'hen-opal' || c.id === 'hen-copper'
-            )) ||
-            (Array.isArray(cloudData.coops) && cloudData.coops.some((coop: any) => 
-              coop.id === 'coop-meadow' || coop.id === 'coop-heritage-barn' || coop.id === 'coop-pullet-nursery'
-            ))
+        const cloudEnvelope = await fetchUserFlockEnvelope(user.uid);
+        if (!isMounted) return;
+
+        if (cloudEnvelope && Array.isArray(cloudEnvelope.state.coops)) {
+          await applyIncomingCloudEnvelope(cloudEnvelope.state, cloudEnvelope.updatedAt);
+        } else {
+          // New user account: seed their cloud record with current local state
+          const localInitial = latestStateRef.current;
+          isCloudLoadedRef.current = true;
+          await pushStateToCloud(user.uid, localInitial);
+        }
+
+        if (isMounted && !user.isDemo) {
+          unsubscribeSnapshot = subscribeToUserFlockEnvelope(
+            user.uid,
+            (envelope) => {
+              if (!isMounted) return;
+              applyIncomingCloudEnvelope(envelope.state, envelope.updatedAt).catch(console.warn);
+            },
+            (err) => {
+              console.warn('Live snapshot listener notice:', err);
+            }
           );
-          if (hasDemoData) {
-            const clean = loadFlockState();
-            await saveUserFlockData(user.uid, clean);
-            setState(clean);
-            isCloudLoadedRef.current = true;
-          } else if (cloudData && Array.isArray(cloudData.coops)) {
-            setState(cloudData);
-            isCloudLoadedRef.current = true;
-          } else {
-            // New user account: seed their cloud record with current clean state
-            await saveUserFlockData(user.uid, state);
-            isCloudLoadedRef.current = true;
-          }
         }
       } catch (err) {
-        console.warn('Initial cloud sync error:', err);
+        console.warn('Initial cloud sync error (keeping local device records):', err);
+        setSyncError('Cloud connection unavailable. Working from your local device backup.');
       }
     }
 
@@ -138,20 +246,59 @@ function FlockAppContent() {
 
     return () => {
       isMounted = false;
+      if (unsubscribeSnapshot) {
+        unsubscribeSnapshot();
+      }
     };
-  }, [user]);
+  }, [user, pushStateToCloud]);
 
-  // Sync state to local storage and Firestore if authenticated
+  // Sync state to local storage immediately and push pending changes to Firestore with pagehide/online flush
   useEffect(() => {
     saveFlockState(state);
 
+    if (isApplyingRemoteRef.current) {
+      isApplyingRemoteRef.current = false;
+      return;
+    }
+
     if (user && isCloudLoadedRef.current) {
       const timeout = setTimeout(() => {
-        saveUserFlockData(user.uid, state).catch(console.error);
-      }, 500);
+        pushStateToCloud(user.uid, latestStateRef.current);
+      }, 150);
       return () => clearTimeout(timeout);
     }
-  }, [state, user]);
+  }, [state, user, pushStateToCloud]);
+
+  // Flush pending cloud writes immediately when mobile PWA backgrounds, tab closes, or network reconnects
+  useEffect(() => {
+    if (!user) return;
+
+    const flushIfDirty = () => {
+      if (!isCloudLoadedRef.current) return;
+      const pending = getPendingCloudSync();
+      if (pending.dirty) {
+        pushStateToCloud(user.uid, latestStateRef.current);
+      }
+    };
+
+    const handleVisibilityChange = () => {
+      if (document.visibilityState === 'hidden') {
+        flushIfDirty();
+      }
+    };
+
+    window.addEventListener('visibilitychange', handleVisibilityChange);
+    window.addEventListener('pagehide', flushIfDirty);
+    window.addEventListener('beforeunload', flushIfDirty);
+    window.addEventListener('online', flushIfDirty);
+
+    return () => {
+      window.removeEventListener('visibilitychange', handleVisibilityChange);
+      window.removeEventListener('pagehide', flushIfDirty);
+      window.removeEventListener('beforeunload', flushIfDirty);
+      window.removeEventListener('online', flushIfDirty);
+    };
+  }, [user, pushStateToCloud]);
 
   // Handlers for Eggs
   const handleOpenLogEggs = (logToEdit?: EggLog | null) => {
@@ -165,26 +312,36 @@ function FlockAppContent() {
   };
 
   const handleSaveEggLog = (log: EggLog) => {
-    setState(prev => {
-      const exists = prev.eggLogs.some(l => l.id === log.id);
-      return {
-        ...prev,
-        eggLogs: exists
+    commitLocalMutation(
+      prev => {
+        const exists = prev.eggLogs.some(l => l.id === log.id);
+        const nextLogs = exists
           ? prev.eggLogs.map(l => (l.id === log.id ? log : l))
-          : [log, ...prev.eggLogs],
-      };
-    });
+          : [log, ...prev.eggLogs];
+        nextLogs.sort(compareEggLogsDesc);
+        return {
+          ...prev,
+          eggLogs: nextLogs,
+        };
+      },
+      undefined,
+      'egg_log_saved'
+    );
   };
 
   const handleDeleteEggLog = (logId: string) => {
-    setState(prev => ({
-      ...prev,
-      eggLogs: prev.eggLogs.filter(l => l.id !== logId),
-    }));
+    commitLocalMutation(
+      prev => ({
+        ...prev,
+        eggLogs: prev.eggLogs.filter(l => l.id !== logId),
+      }),
+      { collection: 'eggLogs', id: logId },
+      'egg_log_deleted'
+    );
   };
 
   const handleSaveEggBatch = (batch: EggBatch) => {
-    setState(prev => {
+    commitLocalMutation(prev => {
       const existing = prev.eggBatches || [];
       const index = existing.findIndex(b => b.id === batch.id);
       return {
@@ -208,26 +365,33 @@ function FlockAppContent() {
   };
 
   const handleSaveChicken = (chicken: Chicken) => {
-    setState(prev => {
-      const exists = prev.chickens.some(c => c.id === chicken.id);
-      return {
-        ...prev,
-        chickens: exists
-          ? prev.chickens.map(c => (c.id === chicken.id ? chicken : c))
-          : [chicken, ...prev.chickens],
-      };
-    });
+    commitLocalMutation(
+      prev => {
+        const exists = prev.chickens.some(c => c.id === chicken.id);
+        return {
+          ...prev,
+          chickens: exists
+            ? prev.chickens.map(c => (c.id === chicken.id ? chicken : c))
+            : [chicken, ...prev.chickens],
+        };
+      },
+      undefined,
+      'chicken_saved'
+    );
   };
 
   const handleDeleteChicken = (chickenId: string) => {
-    setState(prev => ({
-      ...prev,
-      chickens: prev.chickens.filter(c => c.id !== chickenId),
-    }));
+    commitLocalMutation(
+      prev => ({
+        ...prev,
+        chickens: prev.chickens.filter(c => c.id !== chickenId),
+      }),
+      { collection: 'chickens', id: chickenId }
+    );
   };
 
   const handleSaveWeight = (chickenId: string, record: WeightRecord) => {
-    setState(prev => ({
+    commitLocalMutation(prev => ({
       ...prev,
       chickens: prev.chickens.map(c => {
         if (c.id !== chickenId) return c;
@@ -241,7 +405,7 @@ function FlockAppContent() {
   };
 
   const handleTransferChicken = (chickenId: string, targetCoopId: string) => {
-    setState(prev => ({
+    commitLocalMutation(prev => ({
       ...prev,
       chickens: prev.chickens.map(c => {
         if (c.id !== chickenId) return c;
@@ -262,7 +426,7 @@ function FlockAppContent() {
   };
 
   const handleSaveCoop = (coop: Coop) => {
-    setState(prev => {
+    commitLocalMutation(prev => {
       const exists = prev.coops.some(c => c.id === coop.id);
       return {
         ...prev,
@@ -274,29 +438,32 @@ function FlockAppContent() {
   };
 
   const handleDeleteCoop = (coopId: string) => {
-    setState(prev => ({
-      ...prev,
-      coops: prev.coops.filter(c => c.id !== coopId),
-    }));
+    commitLocalMutation(
+      prev => ({
+        ...prev,
+        coops: prev.coops.filter(c => c.id !== coopId),
+      }),
+      { collection: 'coops', id: coopId }
+    );
   };
 
   const handleCleanCoop = (coopId: string) => {
     const todayStr = getTodayDateStr(state.timezone);
-    setState(prev => ({
+    commitLocalMutation(prev => ({
       ...prev,
       coops: prev.coops.map(c => (c.id === coopId ? { ...c, lastCleanedDate: todayStr } : c)),
     }));
   };
 
   const handleSaveEnvLog = (log: CoopEnvironmentLog) => {
-    setState(prev => ({
+    commitLocalMutation(prev => ({
       ...prev,
       coopEnvironmentLogs: [log, ...(prev.coopEnvironmentLogs || [])],
     }));
   };
 
   const handleToggleMaintenance = (taskId: string) => {
-    setState(prev => ({
+    commitLocalMutation(prev => ({
       ...prev,
       coopMaintenanceItems: (prev.coopMaintenanceItems || []).map(m =>
         m.id === taskId ? { ...m, completed: !m.completed } : m
@@ -305,7 +472,7 @@ function FlockAppContent() {
   };
 
   const handleSaveMaintenanceTask = (task: CoopMaintenanceItem) => {
-    setState(prev => ({
+    commitLocalMutation(prev => ({
       ...prev,
       coopMaintenanceItems: [task, ...(prev.coopMaintenanceItems || [])],
     }));
@@ -313,7 +480,7 @@ function FlockAppContent() {
 
   // Handlers for Feed Inventory
   const handleSaveFeedItem = (item: FeedItem) => {
-    setState(prev => {
+    commitLocalMutation(prev => {
       const existing = prev.feedInventory || [];
       const index = existing.findIndex(f => f.id === item.id);
       return {
@@ -326,15 +493,18 @@ function FlockAppContent() {
   };
 
   const handleDeleteFeedItem = (itemId: string) => {
-    setState(prev => ({
-      ...prev,
-      feedInventory: (prev.feedInventory || []).filter(f => f.id !== itemId),
-    }));
+    commitLocalMutation(
+      prev => ({
+        ...prev,
+        feedInventory: (prev.feedInventory || []).filter(f => f.id !== itemId),
+      }),
+      { collection: 'feedInventory', id: itemId }
+    );
   };
 
   // Handlers for Incubation
   const handleSaveIncubationBatch = (batch: IncubationBatch) => {
-    setState(prev => {
+    commitLocalMutation(prev => {
       const existing = prev.incubationBatches || [];
       const index = existing.findIndex(b => b.id === batch.id);
       return {
@@ -347,29 +517,32 @@ function FlockAppContent() {
   };
 
   const handleDeleteIncubationBatch = (batchId: string) => {
-    setState(prev => ({
-      ...prev,
-      incubationBatches: (prev.incubationBatches || []).filter(b => b.id !== batchId),
-    }));
+    commitLocalMutation(
+      prev => ({
+        ...prev,
+        incubationBatches: (prev.incubationBatches || []).filter(b => b.id !== batchId),
+      }),
+      { collection: 'incubationBatches', id: batchId }
+    );
   };
 
   // Handlers for Health & Security
   const handleSaveHealthRecord = (record: HealthRecord) => {
-    setState(prev => ({
+    commitLocalMutation(prev => ({
       ...prev,
       healthRecords: [record, ...(prev.healthRecords || [])],
     }));
   };
 
   const handleSavePredatorIncident = (incident: PredatorIncident) => {
-    setState(prev => ({
+    commitLocalMutation(prev => ({
       ...prev,
       predatorIncidents: [incident, ...(prev.predatorIncidents || [])],
     }));
   };
 
   const handleSaveSecurityChecklist = (checklist: SecurityChecklist) => {
-    setState(prev => {
+    commitLocalMutation(prev => {
       const existing = prev.securityChecklists || [];
       const index = existing.findIndex(c => c.date === checklist.date);
       return {
@@ -383,22 +556,25 @@ function FlockAppContent() {
 
   // Handlers for Finances
   const handleSaveTransaction = (tx: FinancialTransaction) => {
-    setState(prev => ({
+    commitLocalMutation(prev => ({
       ...prev,
       transactions: [tx, ...(prev.transactions || [])],
     }));
   };
 
   const handleDeleteTransaction = (txId: string) => {
-    setState(prev => ({
-      ...prev,
-      transactions: (prev.transactions || []).filter(t => t.id !== txId),
-    }));
+    commitLocalMutation(
+      prev => ({
+        ...prev,
+        transactions: (prev.transactions || []).filter(t => t.id !== txId),
+      }),
+      { collection: 'transactions', id: txId }
+    );
   };
 
   // Handlers for Smart Reminders
   const handleToggleReminder = (reminderId: string) => {
-    setState(prev => ({
+    commitLocalMutation(prev => ({
       ...prev,
       reminders: (prev.reminders || []).map(r =>
         r.id === reminderId ? { ...r, completed: !r.completed } : r
@@ -490,6 +666,42 @@ function FlockAppContent() {
 
       {/* Main Workspace Canvas */}
       <main className="flex-1 max-w-7xl w-full mx-auto px-4 sm:px-6 lg:px-8 py-6 sm:py-8 pb-24 lg:pb-8 min-w-0 overflow-x-hidden">
+        {syncError && (
+          <div className="mb-5 p-3.5 rounded-xl bg-amber-50 dark:bg-amber-950/50 border border-amber-300 dark:border-amber-800 flex flex-wrap items-center justify-between gap-3 text-xs text-amber-950 dark:text-amber-100">
+            <div className="flex items-center gap-2">
+              <AlertTriangle className="w-4 h-4 text-amber-600 dark:text-amber-400 shrink-0" />
+              <span className="font-medium">{syncError}</span>
+            </div>
+            <div className="flex items-center gap-2">
+              {user && (
+                <button
+                  type="button"
+                  onClick={() => pushStateToCloud(user.uid, latestStateRef.current)}
+                  className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg bg-amber-600 hover:bg-amber-700 text-white font-semibold cursor-pointer"
+                >
+                  <RefreshCw className="w-3 h-3" />
+                  <span>Retry Sync</span>
+                </button>
+              )}
+              <button
+                type="button"
+                onClick={() => exportBackupJson(state)}
+                className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg bg-white dark:bg-stone-800 border border-amber-300 dark:border-stone-700 font-semibold cursor-pointer"
+              >
+                <Download className="w-3 h-3" />
+                <span>Backup JSON</span>
+              </button>
+              <button
+                type="button"
+                onClick={() => setSyncError(null)}
+                className="p-1 text-amber-700 dark:text-amber-300 hover:opacity-75 cursor-pointer"
+                aria-label="Dismiss sync notice"
+              >
+                <X className="w-3.5 h-3.5" />
+              </button>
+            </div>
+          </div>
+        )}
         {activeTab === 'dashboard' && (
           <DashboardTab
             coops={state.coops}
@@ -520,6 +732,7 @@ function FlockAppContent() {
             chickens={state.chickens}
             eggLogs={state.eggLogs}
             eggBatches={state.eggBatches || []}
+            timezone={state.timezone || getTimeZone()}
             onOpenLogEggs={() => handleOpenLogEggs()}
             onEditLog={handleOpenLogEggs}
             onDeleteLog={handleDeleteEggLog}

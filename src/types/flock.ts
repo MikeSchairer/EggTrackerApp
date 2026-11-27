@@ -316,4 +316,5 @@ export interface FlockState {
   coopMaintenanceItems?: CoopMaintenanceItem[];
   timezone?: string;
   tabCustomization?: TabCustomizationState;
+  lastModified?: string;
 }

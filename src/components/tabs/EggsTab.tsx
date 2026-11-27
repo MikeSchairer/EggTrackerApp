@@ -1,4 +1,4 @@
-import React, { useState } from 'react';
+import React, { useState, useMemo } from 'react';
 import { 
   Egg, 
   Plus, 
@@ -22,7 +22,7 @@ import { EGG_SIZES, EGG_COLORS, EGG_SHAPES, CHICKEN_BREEDS } from '../../data/br
 import { EggVisual } from '../EggVisual';
 import { exportEggsCsv } from '../../utils/storage';
 import { calculateLayingRate, calculateEggFreshnessTier } from '../../utils/flockCalculations';
-import { getTodayDateStr } from '../../utils/dateUtils';
+import { getTodayDateStr, shiftDate, compareEggLogsDesc } from '../../utils/dateUtils';
 import { useCustomization } from '../../context/CustomizationContext';
 import { TabCustomizeControls, CustomizableSectionList } from '../TabCustomizeBar';
 
@@ -31,6 +31,7 @@ interface EggsTabProps {
   chickens: Chicken[];
   eggLogs: EggLog[];
   eggBatches?: EggBatch[];
+  timezone?: string;
   onOpenLogEggs: () => void;
   onEditLog?: (log: EggLog) => void;
   onDeleteLog: (logId: string) => void;
@@ -42,18 +43,20 @@ export const EggsTab: React.FC<EggsTabProps> = ({
   chickens,
   eggLogs,
   eggBatches = [],
+  timezone,
   onOpenLogEggs,
   onEditLog,
   onDeleteLog,
   onSaveEggBatch,
 }) => {
   const { isItemVisible } = useCustomization();
+  const sortedEggLogs = useMemo(() => [...eggLogs].sort(compareEggLogsDesc), [eggLogs]);
   const [subView, setSubView] = useState<'ledger' | 'inventory'>('ledger');
   const [selectedCoopFilter, setSelectedCoopFilter] = useState<string>('all');
   const [selectedColorFilter, setSelectedColorFilter] = useState<string>('all');
   const [selectedSizeFilter, setSelectedSizeFilter] = useState<string>('all');
   const [selectedShapeFilter, setSelectedShapeFilter] = useState<string>('all');
-  const [expandedLogId, setExpandedLogId] = useState<string | null>(eggLogs[0]?.id || null);
+  const [expandedLogId, setExpandedLogId] = useState<string | null>(() => sortedEggLogs[0]?.id || null);
 
   // New batch modal
   const [isNewBatchOpen, setIsNewBatchOpen] = useState<boolean>(false);
@@ -70,13 +73,18 @@ export const EggsTab: React.FC<EggsTabProps> = ({
   // Active laying hens count
   const activeHens = chickens.filter(c => c.gender === 'hen' && (c.lifeStage === 'active_layer' || c.lifeStage === 'point_of_lay') && c.status !== 'deceased' && c.status !== 'sold' && c.status !== 'rehomed');
 
-  // Production Metrics
-  const last7DaysLogs = eggLogs.slice(0, 7);
-  const last7DaysTotal = last7DaysLogs.reduce((sum, l) => sum + l.totalEggs, 0);
-  const last7DaysAvg = last7DaysLogs.length > 0 ? (last7DaysTotal / last7DaysLogs.length).toFixed(1) : '0';
-  const layingRate7Day = calculateLayingRate(last7DaysTotal, activeHens.length, Math.max(1, last7DaysLogs.length));
+  const todayStr = getTodayDateStr(timezone);
+  const cutoff7Days = shiftDate(todayStr, -6);
+  const cutoff30Days = shiftDate(todayStr, -29);
 
-  const last30DaysLogs = eggLogs.slice(0, 30);
+  // Production Metrics calculated across actual calendar windows
+  const last7DaysLogs = sortedEggLogs.filter(l => l.date >= cutoff7Days);
+  const last7DaysTotal = last7DaysLogs.reduce((sum, l) => sum + l.totalEggs, 0);
+  const last7DaysUniqueDays = new Set(last7DaysLogs.map(l => l.date)).size;
+  const last7DaysAvg = last7DaysUniqueDays > 0 ? (last7DaysTotal / last7DaysUniqueDays).toFixed(1) : '0';
+  const layingRate7Day = calculateLayingRate(last7DaysTotal, activeHens.length, Math.max(1, last7DaysUniqueDays));
+
+  const last30DaysLogs = sortedEggLogs.filter(l => l.date >= cutoff30Days);
   const last30DaysTotal = last30DaysLogs.reduce((sum, l) => sum + l.totalEggs, 0);
 
   // Condition breakdown
@@ -98,8 +106,8 @@ export const EggsTab: React.FC<EggsTabProps> = ({
     });
   });
 
-  // Filter logs
-  const filteredLogs = eggLogs.filter(log => {
+  // Filter logs (already sorted newest-first)
+  const filteredLogs = sortedEggLogs.filter(log => {
     if (selectedCoopFilter !== 'all' && log.coopId !== selectedCoopFilter) return false;
     if (selectedColorFilter !== 'all' && !log.eggs.some(e => e.color === selectedColorFilter)) return false;
     if (selectedSizeFilter !== 'all' && !log.eggs.some(e => e.size === selectedSizeFilter)) return false;

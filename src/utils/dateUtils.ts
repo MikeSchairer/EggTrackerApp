@@ -121,8 +121,9 @@ export function getCurrentTimeStr(timeZone?: string): string {
       hour: '2-digit',
       minute: '2-digit',
       hour12: false,
+      hourCycle: 'h23',
     });
-    return formatter.format(new Date());
+    return formatter.format(new Date()).replace(/^24:/, '00:');
   } catch {
     const d = new Date();
     return `${String(d.getHours()).padStart(2, '0')}:${String(d.getMinutes()).padStart(2, '0')}`;
@@ -240,4 +241,22 @@ export function getDateRange(endDateStr: string, count: number): string[] {
     dates.push(shiftDate(endDateStr, -i));
   }
   return dates;
+}
+
+/**
+ * Safely compares two EggLog entries newest-first (date descending, then time descending)
+ * without relying on browser-specific Date string parsing that can return NaN in WebKit.
+ */
+export function compareEggLogsDesc(
+  a: { date?: string; time?: string },
+  b: { date?: string; time?: string }
+): number {
+  const dateA = a.date || '';
+  const dateB = b.date || '';
+  if (dateA !== dateB) {
+    return dateB.localeCompare(dateA);
+  }
+  const timeA = (a.time || '12:00').padStart(5, '0');
+  const timeB = (b.time || '12:00').padStart(5, '0');
+  return timeB.localeCompare(timeA);
 }

@@ -41,7 +41,7 @@ import {
   calculateFeedDaysRemaining, 
   getWeatherCareAdvisories 
 } from '../../utils/flockCalculations';
-import { getTodayDateStr, getCurrentDateTimePreview, formatDisplayDate } from '../../utils/dateUtils';
+import { getTodayDateStr, getCurrentDateTimePreview, formatDisplayDate, compareEggLogsDesc } from '../../utils/dateUtils';
 import { EggVisual } from '../EggVisual';
 import { DailyEggCountsBarGraph } from '../DailyEggCountsBarGraph';
 import { ChickenAvatar } from '../ChickenAvatar';
@@ -195,7 +195,7 @@ export const DashboardTab: React.FC<DashboardTabProps> = ({
   // Recent 5 logs
   const recentLogs = useMemo(() => {
     return [...eggLogs]
-      .sort((a, b) => new Date(`${b.date}T${b.time || '12:00'}`).getTime() - new Date(`${a.date}T${a.time || '12:00'}`).getTime())
+      .sort(compareEggLogsDesc)
       .slice(0, 5);
   }, [eggLogs]);
 
